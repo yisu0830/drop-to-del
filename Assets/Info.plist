@@ -20,5 +20,7 @@
 	<string>2</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>14.0</string>
+	<key>NSAppleEventsUsageDescription</key>
+	<string>允许 Drop to Del 通过 Finder 将拖入的应用移到废纸篓。</string>
 </dict>
 </plist>

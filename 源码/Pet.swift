@@ -12,8 +12,9 @@ final class DesktopPet:NSView {
     static let paperFadeDepth: CGFloat = 10
     static let particleOverflow: CGFloat = 23
     static let paperFallDuration: TimeInterval = 1.30
-    var dropped:((URL)->Void)?
+    var dropped:((URL, Bool)->Void)?
     var clicked:(()->Void)?
+    var hideRequested: (() -> Void)?
     var checklistPaper: NSImage?
     var checklistVisible = false { didSet { if oldValue != checklistVisible { needsDisplay = true } } }
     var feedingChecklist = false { didSet { needsDisplay = true } }
@@ -32,16 +33,17 @@ final class DesktopPet:NSView {
     override init(frame:NSRect){
         super.init(frame:frame)
         registerForDraggedTypes([.fileURL])
-        toolTip="拖动机身可移动，拖入项目或应用可扫描，右键退出"
+        toolTip="拖动机身可移动，拖入应用可卸载，拖入项目可扫描，右键可隐藏桌宠"
         let m=NSMenu()
         m.addItem(withTitle:"选择项目…",action:#selector(pick),keyEquivalent:"").target=self
         m.addItem(.separator())
-        m.addItem(withTitle:"退出 Drop to Del",action:#selector(NSApplication.terminate(_:)),keyEquivalent:"q").target=NSApp
+        m.addItem(withTitle:"隐藏桌宠",action:#selector(hidePet),keyEquivalent:"").target=self
         menu=m
     }
     required init?(coder:NSCoder){fatalError()}
+    @objc private func hidePet() { hideRequested?() }
     @objc func pick(){guard !busy else{return}; let p=NSOpenPanel();p.canChooseDirectories=true;p.canChooseFiles=true
-        if p.runModal() == .OK,let u=p.url{dropped?(u)}}
+        if p.runModal() == .OK,let u=p.url{dropped?(u, false)}}
     override func acceptsFirstMouse(for event:NSEvent?)->Bool{true}
     override func mouseDown(with event: NSEvent) {
         guard !feedingChecklist else { return }
@@ -72,7 +74,7 @@ final class DesktopPet:NSView {
     }
     override func draggingEntered(_ sender:NSDraggingInfo)->NSDragOperation{highlight = !busy && urls(sender).count==1;return highlight ? .copy:[]}
     override func draggingExited(_ sender:NSDraggingInfo?){highlight=false}
-    override func performDragOperation(_ sender:NSDraggingInfo)->Bool{highlight=false;guard !busy,let u=urls(sender).first else{return false};dropped?(u);return true}
+    override func performDragOperation(_ sender:NSDraggingInfo)->Bool{highlight=false;guard !busy,let u=urls(sender).first else{return false};dropped?(u, true);return true}
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         if let tracking { removeTrackingArea(tracking) }
@@ -292,7 +294,13 @@ final class Host: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let screen = NSScreen.main?.visibleFrame ?? .zero
         window.setFrameOrigin(NSPoint(x: screen.maxX - pet.bounds.width - 39, y: screen.minY + 55))
         window.orderFrontRegardless()
-        pet.dropped = { [weak self] url in self?.show(url) }
+        pet.dropped = { [weak self] url, dragged in self?.show(url, dragged: dragged) }
+        pet.hideRequested = { [weak self] in
+            guard let self else { return }
+            dismissBubble()
+            hideResults()
+            window.orderOut(nil)
+        }
         pet.clicked = { [weak self] in
             guard let self, !pet.busy else { return }
             if results?.isVisible == true { hideResults() }
@@ -406,7 +414,7 @@ final class Host: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func reportSuccess(_ summary: String) {
         dismissBubble()
         hideResults()
-        guard let screen = window.screen ?? NSScreen.main else { return }
+        guard window.isVisible, let screen = window.screen ?? NSScreen.main else { return }
         let label = NSHostingView(rootView:
             VStack(alignment: .leading, spacing: 3) {
                 Label(summary, systemImage: "checkmark.circle.fill").font(.headline.monospacedDigit())
@@ -448,13 +456,14 @@ final class Host: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func present() {
+        guard window.isVisible else { return }
         dismissBubble()
         pet.checklistVisible = true
         results?.orderFrontRegardless()
         positionResults()
     }
 
-    func show(_ url: URL) {
+    func show(_ url: URL, dragged: Bool) {
         guard !pet.busy else { return }
         if results == nil {
             let panel = ChecklistWindow(contentRect: NSRect(origin: .zero, size: resultSize),
@@ -471,7 +480,7 @@ final class Host: NSObject, NSApplicationDelegate, NSWindowDelegate {
             panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
             results = panel
         }
-        results?.contentViewController = NSHostingController(rootView: Panel(initial: url, petState: { [weak self] busy, cutting in
+        results?.contentViewController = NSHostingController(rootView: Panel(initial: url, droppedApplication: dragged && Scan.isApplication(url), petState: { [weak self] busy, cutting in
             self?.pet.busy = busy
             self?.pet.cutting = cutting
         }, hide: { [weak self] in

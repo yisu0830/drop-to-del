@@ -225,11 +225,58 @@ enum Scan {
         }
         return false
     }
-    static func trash(_ item: Item) throws {
+    private static func verifiedURL(_ item: Item) throws -> URL {
         let p = item.url.standardizedFileURL
         guard p.resolvingSymlinksInPath().path == p.path, p == item.root || p.path.hasPrefix(item.root.path + "/") else { throw CocoaError(.fileWriteInvalidFileName) }
         let a = try fm.attributesOfItem(atPath:p.path)
         guard a[.modificationDate] as? Date == item.stamp, (a[.systemFileNumber] as? NSNumber)?.uint64Value == item.inode else { throw NSError(domain:"Scan",code:1,userInfo:[NSLocalizedDescriptionKey:"文件已改变，请重新扫描"]) }
-        try fm.trashItem(at:p,resultingItemURL:nil)
+        return p
+    }
+
+    static func errorDetails(_ error: NSError) -> String {
+        var lines = ["\(error.localizedDescription) [\(error.domain) \(error.code)]"]
+        if let cause = error.userInfo[NSUnderlyingErrorKey] as? NSError {
+            lines.append("\(cause.localizedDescription) [\(cause.domain) \(cause.code)]")
+            if let underlying = cause.userInfo[NSUnderlyingErrorKey] as? NSError {
+                lines.append("\(underlying.localizedDescription) [\(underlying.domain) \(underlying.code)]")
+            }
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    static func trash(_ item: Item, application: URL?) throws {
+        let url = try verifiedURL(item)
+        do {
+            try fm.trashItem(at: url, resultingItemURL: nil)
+        } catch let original as NSError {
+            guard let application, isApplication(url),
+                  application.standardizedFileURL.resolvingSymlinksInPath().path == url.path,
+                  try url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true,
+                  original.domain == NSCocoaErrorDomain,
+                  [CocoaError.fileWriteNoPermission.rawValue, CocoaError.fileReadNoPermission.rawValue].contains(original.code)
+            else { throw original }
+
+            _ = try verifiedURL(item)
+            let finder = Process()
+            finder.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+            finder.arguments = ["-e", """
+                on run argv
+                    set targetApp to (POSIX file (item 1 of argv)) as alias
+                    tell application id "com.apple.finder" to delete targetApp
+                end run
+                """, url.path]
+            let errors = Pipe()
+            finder.standardError = errors
+            finder.standardOutput = FileHandle.nullDevice
+            try finder.run()
+            let data = errors.fileHandleForReading.readDataToEndOfFile()
+            finder.waitUntilExit()
+            if finder.terminationStatus != 0 {
+                let message = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+                throw NSError(domain: "Finder", code: Int(finder.terminationStatus),
+                              userInfo: [NSLocalizedDescriptionKey: message.isEmpty ? original.localizedDescription : message,
+                                         NSUnderlyingErrorKey: original])
+            }
+        }
     }
 }

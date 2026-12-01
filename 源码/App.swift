@@ -69,6 +69,7 @@ private final class ShredPlayback {
 struct Panel:View {
     @State private var currentSound: NSSound?
     let initial:URL
+    let droppedApplication: Bool
     let petState: (Bool, Bool) -> Void
     let hide: () -> Void
     let captureSheet: () -> Void
@@ -89,7 +90,7 @@ struct Panel:View {
     @State var status="正在扫描…"
     var scanningApplication: Bool { Scan.isApplication(initial) }
     var chosen:[Item]{rows.filter{$0.checked}}
-    func scan(_ url:URL){
+    func scan(_ url:URL, excludeInstallers: Bool = false){
         guard !busy else { return }
         withAnimation(reduceMotion ? nil : .easeIn(duration: 0.18)) { unfolded = false }
         busy = true
@@ -106,52 +107,61 @@ struct Panel:View {
             DispatchQueue.main.asyncAfter(deadline: max(.now(), revealTime)) {
                 PanelSound.checklist.play(replacing: &currentSound)
                 rows = found
+                if excludeInstallers {
+                    for index in rows.indices where rows[index].title == "可能的安装包" {
+                        rows[index].checked = false
+                    }
+                }
                 if scanningApplication { expanded = Set(found.map(\.title)) }
-                busy = false
                 status = "\(found.count) 项" + (missed > 0 ? " · 部分未读取" : "")
-                petState(false, false)
-                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.34)) { unfolded = true }
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.34), completionCriteria: .removed) {
+                    unfolded = true
+                } completion: {
+                    busy = false
+                    petState(false, false)
+                }
             }
         }
     }
     func pick(){let p=NSOpenPanel(); p.canChooseDirectories=true; p.canChooseFiles=true; if p.runModal() == .OK,let url=p.url{scan(url)}}
     func clean(){
-        let batch=chosen
+        clean(chosen)
+    }
+    func clean(_ batch: [Item]) {
         guard !busy && !batch.isEmpty else { return }
         if !reduceMotion { captureSheet() }
         completed = false
         busy = true
         currentSound?.stop()
-        let playback = ShredPlayback(reducedMotion: reduceMotion, animateCycle: animateShredCycle)
-        petState(true, reduceMotion)
-        if reduceMotion {
-            playback.playCycle()
-            withAnimation(.easeOut(duration: 0.2)) { feeding = true }
-        } else {
-            withAnimation(.easeInOut(duration: 0.32)) { feeding = true }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.32) {
-                beginFeed { playback.playCycle() }
-                withAnimation(.linear(duration: 0.48).delay(0.22)) { sliding = true }
-            }
-        }
+        status = "正在移入废纸篓…"
+        petState(true, false)
+        let application = root.flatMap { Scan.isApplication($0) ? $0 : nil }
         DispatchQueue.global(qos: .userInitiated).async {
             var done = Set<String>()
             var failures = [(item: Item, message: String)]()
-            var hasPermissionFailure = false
             for item in batch {
                 do {
-                    try Scan.trash(item)
+                    try Scan.trash(item, application: application)
                     done.insert(item.id)
                 } catch {
                     let failure = error as NSError
-                    let permissionDenied = failure.domain == NSCocoaErrorDomain &&
-                        [CocoaError.fileReadNoPermission.rawValue, CocoaError.fileWriteNoPermission.rawValue].contains(failure.code)
-                    hasPermissionFailure = hasPermissionFailure || permissionDenied
-                    let message = permissionDenied ? "权限不足" : error.localizedDescription
+                    let message = Scan.errorDetails(failure)
                     failures.append((item, message))
                 }
             }
             DispatchQueue.main.async {
+                let playback = ShredPlayback(reducedMotion: reduceMotion, animateCycle: animateShredCycle)
+                petState(true, reduceMotion)
+                if reduceMotion {
+                    playback.playCycle()
+                    withAnimation(.easeOut(duration: 0.2)) { feeding = true }
+                } else {
+                    withAnimation(.easeInOut(duration: 0.32)) { feeding = true }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.32) {
+                        beginFeed { playback.playCycle() }
+                        withAnimation(.linear(duration: 0.48).delay(0.22)) { sliding = true }
+                    }
+                }
                 playback.finishAfterCycle {
                     let cue: PanelSound = failures.isEmpty ? .success : .failure
                     cue.play(replacing: &currentSound)
@@ -174,23 +184,41 @@ struct Panel:View {
                         feeding = false
                         sliding = false
                     }
-                    if !failures.isEmpty {
-                        let alert = NSAlert()
-                        alert.messageText = done.isEmpty ? "所选项目未能移入废纸篓" : "部分项目未能移入废纸篓"
-                        alert.informativeText = failures.prefix(6).map {
-                            $0.item.url.lastPathComponent + " · " + $0.message
-                        }.joined(separator: "\n")
-                        if hasPermissionFailure {
-                            alert.informativeText += "\n\n如果 macOS 提示授权，允许后可重试。也可以在 Finder 中定位并尝试手动移入废纸篓。"
-                        }
-                        alert.addButton(withTitle: "关闭")
-                        alert.addButton(withTitle: "在 Finder 中查看")
-                        if alert.runModal() == .alertSecondButtonReturn {
-                            NSWorkspace.shared.activateFileViewerSelecting(failures.map(\.item.url))
-                        }
-                    }
+
                 }
             }
+        }
+    }
+
+    private func showFailure(_ item: Item, _ failure: String) {
+        NSWorkspace.shared.activateFileViewerSelecting([item.url])
+        let details = item.url.path + "\n\n" + failure
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 420, height: 180))
+        scroll.hasVerticalScroller = true
+        let view = NSTextView(frame: scroll.contentView.bounds)
+        view.isEditable = false
+        view.isSelectable = true
+        view.isVerticallyResizable = true
+        view.autoresizingMask = [.width]
+        view.textContainer?.widthTracksTextView = true
+        view.string = details
+        scroll.documentView = view
+        let alert = NSAlert()
+        alert.messageText = "移入废纸篓失败"
+        alert.accessoryView = scroll
+        alert.addButton(withTitle: "关闭")
+        alert.addButton(withTitle: "复制完整错误")
+        alert.addButton(withTitle: "打开完全磁盘访问权限")
+        switch alert.runModal() {
+        case .alertSecondButtonReturn:
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(details, forType: .string)
+        case .alertThirdButtonReturn:
+            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
+                NSWorkspace.shared.open(url)
+            }
+        default:
+            break
         }
     }
 
@@ -234,10 +262,9 @@ struct Panel:View {
                                 .font(.system(size: 9, design: .monospaced))
                                 .foregroundStyle(muted)
                             if let failure = cleanupFailures[item.id] {
-                                Text(failure)
+                                Button("查看错误详情") { showFailure(item, failure) }
+                                    .buttonStyle(.plain)
                                     .foregroundStyle(.red)
-                                    .lineLimit(2)
-                                    .help(failure)
                             }
                         }
                         Spacer(minLength: 0)
@@ -352,7 +379,7 @@ struct Panel:View {
         .clipped()
         .opacity(feeding && reduceMotion ? 0 : 1)
         .allowsHitTesting(!feeding && unfolded)
-        .onAppear { if root == nil { scan(initial) } }
+        .onAppear { if root == nil { scan(initial, excludeInstallers: droppedApplication) } }
     }
 }
 
